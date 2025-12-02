@@ -6,3 +6,5 @@ vae_mds
 ckpt
 flow
 .venv
+.DS_Store
+.ipynb_checkpoints

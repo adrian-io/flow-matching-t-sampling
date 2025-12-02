@@ -1,0 +1,8 @@
+torch
+torchvision
+backpack-for-pytorch
+numpy
+scipy
+PyYAML
+tqdm
+wandb  # optional

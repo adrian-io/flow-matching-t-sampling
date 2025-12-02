@@ -1,0 +1,49 @@
+# config.yaml - RF + ATS options
+device: "auto"            # auto | cpu | cuda | mps
+dataset: "mnist"          # mnist | cifar
+batch_size: 256
+epochs: 30
+seed: 42
+
+# model
+channels: 1
+image_size: 32
+model_dim: 64
+model_layers: 4
+model_heads: 2
+
+# optimizer
+lr_model: 5.0e-4
+lr_policy: 1.0e-3
+policy_entropy_coef: 1.0e-2
+
+# sampler / policy
+t_sampling: "adaptive"    # adaptive | uniform | ln | sinusoidal | quadratic
+policy_mode: "nn"       # "nn" | "paper" | "both"
+policy_hidden: 128
+timesteps: 100
+
+# policy update and delta options
+update_policy_every: 1
+use_true_delta: false
+use_approx_delta: true
+delta_S_size: 3
+queue_size_Q: 20
+feature_select_every: 1
+
+# gradient variance diagnostics
+grad_var_mode: "norm"     # "norm" or "full"
+grad_var_batches_per_t: 4
+eval_T: 100
+eval_subset_size: 128
+
+# logging
+log_csv: "logs/sample_log.csv"
+contents_dir: "contents"
+save_grads_dir: "logs/grads"
+save_losses_dir: "logs/losses"
+
+# misc
+policy_steps_per_model_step: 1
+entropy_coef: 0.01
+ema_baseline_momentum: 0.95
