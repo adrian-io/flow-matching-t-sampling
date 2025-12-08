@@ -1,147 +1,186 @@
-# rf/rf_model.py
 import torch
+import numpy as np
 from torch.distributions import Beta
 from .policy import beta_sample_from_ab
-from .feature_queue import FeatureQueue
-import numpy as np
+from .feature_queue_fast import FeatureQueueFast
+from .schedules import sample_nonadaptive_t
 
 def clamp_01(t):
     return torch.clamp(t, min=0.0, max=1.0 - 1e-6)
 
 class RFWrapper:
-    def __init__(self, model, policy_nn=None, t_sampling="adaptive", timesteps=100,
-                 policy_mode="both", device="cpu", queue_size=20):
+    """
+    Wrapper that provides:
+      - non-adaptive sampling (uniform / ln / sinusoidal / quadratic)
+      - ATS-based sampling (policy network to sample t for a selected x0)
+      - Algorithm 2: feature-queue based approximation of Delta^t_k
+    """
+
+    def __init__(self, model, policy_nn=None, t_sampling="uniform", timesteps=100,
+                 policy_mode="ats", device="cpu", queue_size=200, top_M=5):
         self.model = model
         self.policy_nn = policy_nn
         self.t_sampling = t_sampling
-        self.timesteps = timesteps
-        self.device = device
-        self.policy_mode = policy_mode  # 'nn' | 'paper' | 'both'
-        # feature queue for paper mode
-        self.queue = FeatureQueue(T=timesteps, Q_max=queue_size)
-        # buffers for last sampled policy outputs (when using adaptive)
-        self.last_logprob = None
-        self.last_entropy = None
+        self.timesteps = int(timesteps)
+        self.device = torch.device(device)
+        self.policy_mode = policy_mode  # 'nonadaptive' or 'ats'
+        # queue used by Algorithm 2
+        self.queue = FeatureQueueFast(T=self.timesteps, Q_max=queue_size)
+        self.top_M = top_M
+
+        # store last policy outputs for REINFORCE (for the single x0 used)
         self.last_a = None
         self.last_b = None
+        self.last_logprob = None
+        self.last_entropy = None
         self.last_t = None
-        # baseline for REINFORCE as EMA
+
+        # EMA baseline for reward
         self._baseline = None
         self.ema_momentum = 0.95
 
-    def sample_t_policy_nn(self, x):
-        # a,b are outputs of the policy NN (require grad w.r.t. policy params)
-        a, b = self.policy_nn(x)  # shape (B,), both on correct device
-        t, logprob, entropy = beta_sample_from_ab(a, b)  # returns t (no grad), logprob/entropy (with grad w.r.t. a,b)
-        # store WITHOUT detach so policy update has gradient path
-        self.last_a = a     # keep tensors with grad (if used)
+    # ----------------
+    # Sampling helpers
+    # ----------------
+    def sample_t_nonadaptive(self, bsize):
+        return sample_nonadaptive_t(self.t_sampling, bsize, self.device)
+
+    def sample_t_policy_for_x0(self, x0):
+        """
+        Given one sample x0 (shape C,H,W) returns:
+          - t scalar tensor on device
+          - stores a,b and last_logprob (tied to these a,b)
+        This follows Algorithm 1: sample a,b ~ pi_phi(.|x0), t ~ Beta(a,b)
+        """
+        if self.policy_nn is None:
+            raise RuntimeError("Policy network missing for ATS mode")
+
+        x0_batch = x0.unsqueeze(0).to(self.device)  # (1, C, H, W)
+        a, b = self.policy_nn(x0_batch)              # shape (1,)
+        a = a.squeeze(0)
+        b = b.squeeze(0)
+        # sample t in a way compatible with MPS / CPU
+        t, log_prob, entropy = beta_sample_from_ab(a, b, device=self.device)
+        # t is shape () or (1,) - convert to scalar tensor
+        if t.dim() > 0:
+            t = t.squeeze(0)
+        # store for policy update
+        self.last_a = a
         self.last_b = b
-        self.last_logprob = logprob
+        self.last_logprob = log_prob
         self.last_entropy = entropy
         self.last_t = t
         return t
 
-
-    # paper-mode: global a,b computed from queue statistics (linear regression on past deltas)
-    def sample_t_policy_paper(self):
-        # Fit linear regression on queue and get top S indices? But paper suggests using feature selection in appendix.
-        # Here, we approximate: compute global (a,b) via simple heuristics from queue: mean Delta per t
-        # Simpler: if queue empty -> uniform Beta(1,1)
-        if self.queue.size() < 2:
-            a = torch.ones(1, device=self.device)
-            b = torch.ones(1, device=self.device)
-            dist = Beta(a, b)
-            t = dist.sample().squeeze()
-            self.last_a = a
-            self.last_b = b
-            self.last_t = t
-            self.last_logprob = dist.log_prob(t)
-            self.last_entropy = dist.entropy()
-            return t
-        # aggregate mean delta across rows to obtain a heuristic: timesteps with larger mean delta -> put more mass there
-        X = np.vstack([row for row, _ in self.queue.queue])  # (n, T)
-        mean_deltas = X.mean(axis=0)  # (T,)
-        # convert mean_deltas into a simple Beta(a,b) by mapping its histogram's center/variance
-        # compute mean position mu in [0,1]
-        T = X.shape[1]
-        positions = np.arange(T) / max(1, T-1)
-        mu = np.sum(positions * (mean_deltas.clip(min=0)))  # non-negative mass
-        if mu == 0:
-            mu = 0.5
-        var = np.var(positions)
-        # simple mapping to a,b via method-of-moments (assume var ~ 1/(a+b+1) scaled) -> use fixed concentration
-        concentration = 5.0
-        a_val = mu * concentration
-        b_val = (1 - mu) * concentration
-        a = torch.tensor([a_val], device=self.device)
-        b = torch.tensor([b_val], device=self.device)
-        dist = Beta(a, b)
-        t = dist.sample().squeeze()
-        self.last_a = a
-        self.last_b = b
-        self.last_logprob = dist.log_prob(t)
-        self.last_entropy = dist.entropy()
-        self.last_t = t
-        return t
-
-    def t_sampling_method(self, bsize, device, x=None):
-        if self.t_sampling == "adaptive":
-            if self.policy_mode in ("nn", "both") and (self.policy_nn is not None) and x is not None:
-                return self.sample_t_policy_nn(x)
-            elif self.policy_mode in ("paper", "both"):
-                # sample scalar and expand to batch
-                t = self.sample_t_policy_paper()
-                return t.repeat(bsize).to(device)
-            else:
-                # fallback to uniform
-                return torch.rand((bsize,), device=device)
-        if self.t_sampling == "ln":
-            nt = torch.randn((bsize,), device=device)
-            t = torch.sigmoid(nt)
-        elif self.t_sampling == "sinusoidal":
-            u = torch.rand((bsize,), device=device)
-            t = 0.5 + 0.5 * torch.sin(torch.pi * (u - 0.5))
-        elif self.t_sampling == "quadratic":
-            u = torch.rand((bsize,), device=device)
-            t = u ** 2
-        else:
-            t = torch.rand((bsize,), device=device)
-        return clamp_01(t)
-
-    def forward(self, x, cond):
+    # ----------------
+    # Forward / loss
+    # ----------------
+    def forward(self, x, cond, t=None):
+        """
+        If t is provided (tensor shape (B,) or scalar), uses it; otherwise uses wrapper sampling.
+        Returns:
+          - batch_loss (scalar tensor)
+          - blsct list for logging: [(t_i, loss_i), ...] length B
+          - per_sample_mse tensor shape (B,)
+        """
         b = x.size(0)
-        # sample t: if adaptive and using NN, we need x; else sampling uses batch size
-        if self.t_sampling == "adaptive" and self.policy_mode in ("nn", "both"):
-            t = self.t_sampling_method(b, x.device, x)
-            # ensure shape (B,)
-            if t.dim() > 1:
-                t = t.view(b)
+        device = x.device
+
+        if t is None:
+            if self.policy_mode == "nonadaptive":
+                t = self.sample_t_nonadaptive(b).to(device)
+            elif self.policy_mode == "ats":
+                # If ATS and we haven't set last_t, fall back to nonadaptive sampling for full batch
+                # Typically the train loop will call sample_t_policy_for_x0 for one x0 and then pass t here.
+                t = self.sample_t_nonadaptive(b).to(device)
+            else:
+                t = self.sample_t_nonadaptive(b).to(device)
         else:
-            t = self.t_sampling_method(b, x.device, None)
+            # ensure shape (B,)
+            if not isinstance(t, torch.Tensor):
+                t = torch.tensor([float(t)] * b, device=device)
+            elif t.dim() == 0:
+                t = t.repeat(b).to(device)
+            elif t.numel() == 1:
+                t = t.repeat(b).to(device)
+            else:
+                t = t.to(device)
+
         t_exp = t.view([b, *([1] * (len(x.shape) - 1))])
-        z1 = torch.randn_like(x)
+        z1 = torch.randn_like(x).to(device)
         zt = (1 - t_exp) * x + t_exp * z1
         vtheta = self.model(zt, t, cond)
         reduce_dims = list(range(1, len(x.shape)))
         per_sample_mse = ((z1 - x - vtheta) ** 2).mean(dim=reduce_dims)  # (B,)
         batch_loss = per_sample_mse.mean()
-        # package list for logging
-        blsct = [(t[i].detach().cpu(), per_sample_mse.detach().cpu()[i].item()) for i in range(b)]
+
+        blsct = [(float(t[i].detach().cpu().item()), float(per_sample_mse.detach().cpu()[i].item())) for i in range(b)]
         return batch_loss, blsct, per_sample_mse.detach()
 
-    # baseline utilities
-    def baseline_update(self, rewards, momentum=0.95):
-        r = float(rewards.mean().item()) if hasattr(rewards, "mean") else float(rewards)
+    # ----------------
+    # Algorithm 2: compute delta row for a single sample
+    # ----------------
+    @torch.no_grad()
+    def compute_delta_row(self, x0, cond0, t_scalar, use_same_noise=True):
+        """
+        Compute delta_{t_k, tau_j} vector for the single example x0.
+        x0: tensor (C,H,W), cond0: scalar-or-tensor
+        t_scalar: float or tensor scalar in [0,1]
+        Returns numpy array of length self.timesteps
+        Important: this is expensive (model eval T times). Use for small subset only.
+        """
+        device = x0.device
+        T = self.timesteps
+        taus = np.linspace(0.0, 1.0, T, endpoint=False).astype(np.float32)
+
+        # sample shared noise z1 for fairness (paper suggests same z1)
+        z1 = torch.randn_like(x0).to(device) if use_same_noise else None
+
+        # loss at t
+        t_tensor = torch.tensor([float(t_scalar)], dtype=torch.float32, device=device)
+        texp = t_tensor.view([1, *([1] * (len(x0.shape) - 1))])
+        if z1 is None:
+            z1 = torch.randn_like(x0).to(device)
+
+        zt = (1 - texp) * x0.unsqueeze(0) + texp * z1.unsqueeze(0)
+        v_t = self.model(zt, t_tensor, cond0.unsqueeze(0))
+        reduce_dims = list(range(1, len(x0.shape)))
+        loss_t = ((z1 - x0 - v_t.squeeze(0)) ** 2).mean(dim=reduce_dims).cpu().numpy()  # scalar
+
+        # compute losses across taus
+        delta_row = np.zeros((T,), dtype=np.float32)
+        for i, tau in enumerate(taus):
+            tau_tensor = torch.tensor([float(tau)], dtype=torch.float32, device=device)
+            tauexp = tau_tensor.view([1, *([1] * (len(x0.shape) - 1))])
+            z_tau = (1 - tauexp) * x0.unsqueeze(0) + tauexp * z1.unsqueeze(0)
+            v_tau = self.model(z_tau, tau_tensor, cond0.unsqueeze(0))
+            loss_tau = ((z1 - x0 - v_tau.squeeze(0)) ** 2).mean(dim=reduce_dims).cpu().numpy()
+            delta_row[i] = float(loss_t - loss_tau)
+        return delta_row
+
+    # ----------------
+    # Queue interface and Algorithm 2 wrapper
+    # ----------------
+    def push_queue(self, delta_row, Delta_scalar=np.nan):
+        self.queue.push(delta_row, Delta_scalar)
+
+    def select_top_M_and_compute_hat_delta(self, delta_row_current):
+        S = self.queue.select_top_M(self.top_M)
+        hat_delta = self.queue.approx_delta_for_current(delta_row_current, S)
+        return hat_delta, S
+
+    # ----------------
+    # Baseline EMA
+    # ----------------
+    def baseline_update(self, reward, momentum=None):
+        if momentum is None:
+            momentum = self.ema_momentum
+        r = float(reward) if not hasattr(reward, "cpu") else float(reward.detach().cpu().item())
         if self._baseline is None:
             self._baseline = r
         else:
-            self._baseline = momentum * self._baseline + (1 - momentum) * r
+            self._baseline = float(momentum * self._baseline + (1.0 - momentum) * r)
         return self._baseline
 
     def baseline_value(self):
         return 0.0 if self._baseline is None else float(self._baseline)
-
-    # Queue operations for paper-mode use
-    def push_queue(self, delta_vec, Delta_scalar):
-        # delta_vec should be numpy array of length timesteps
-        self.queue.push(delta_vec, Delta_scalar)

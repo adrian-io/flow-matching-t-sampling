@@ -1,15 +1,14 @@
-# rf/policy.py
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import numpy as np
-# no need to import torch.distributions for log_prob/entropy (we'll still use it for sampling)
+from torch.distributions import Beta
 
 class PolicyNet(nn.Module):
     """
-    Small conv policy that maps image x -> (a,b) per sample (paper notation).
-    Output shapes: a (B,), b (B,)
+    Small policy net: x -> (a,b) parameters for Beta distribution.
+    Designed to be lightweight.
     """
+
     def __init__(self, in_channels=1, hidden=128):
         super().__init__()
         self.conv = nn.Sequential(
@@ -22,53 +21,44 @@ class PolicyNet(nn.Module):
         self.fc = nn.Linear(hidden, 2)
 
     def forward(self, x):
+        """
+        Input: x shape (B, C, H, W) -> returns a,b tensors shape (B,)
+        Ensure positivity with softplus + small bias.
+        """
         B = x.shape[0]
         h = self.conv(x).view(B, -1)
         out = self.fc(h)
         out = F.softplus(out) + 1e-4
-        a = out[:,0]
-        b = out[:,1]
+        a = out[:, 0]
+        b = out[:, 1]
         return a, b
 
-def beta_sample_from_ab(a: torch.Tensor, b: torch.Tensor):
+def beta_sample_from_ab(a, b, device):
     """
-    MPS/CPU/CUDA-safe Beta sampling.
+    Sample t from Beta(a,b) in a device-agnostic way that keeps log_prob differentiable
+    wrt a and b.
 
-    - Samples t on CPU using numpy.random.beta from a.detach() and b.detach() (sampling is non-differentiable).
-    - Computes analytic log_prob and entropy on-device using tensors a,b (so they have gradient paths to policy params).
-    - Returns:
-        t: Tensor (B,) on same device as a (requires_grad=False)
-        log_prob: Tensor (B,) on same device as a, with grad w.r.t. a,b
-        entropy: Tensor (B,) on same device as a, with grad w.r.t. a,b
+    - a,b: torch tensors (maybe require_grad)
+    - device: torch.device for final tensors
+
+    Returns:
+      t: tensor on device (no grad)
+      log_prob: tensor (requires_grad through a,b)
+      entropy: tensor (requires_grad through a,b)
     """
-    device = a.device
-    dtype = a.dtype
+    # Ensure a and b are on the correct device
+    a = a.to(device)
+    b = b.to(device)
 
-    # Ensure a,b are 1D tensors with same batch dim
-    a = a.contiguous().view(-1)
-    b = b.contiguous().view(-1)
-    B = a.shape[0]
+    # sample on CPU to avoid MPS sampling ops if needed
+    a_cpu = a.detach().cpu()
+    b_cpu = b.detach().cpu()
+    dist_cpu = Beta(a_cpu, b_cpu)
+    t_cpu = dist_cpu.sample()
+    t = t_cpu.to(device)
 
-    # 1) sample on CPU with numpy (safe)
-    a_np = a.detach().cpu().numpy()
-    b_np = b.detach().cpu().numpy()
-    # numpy's beta supports elementwise broadcasting; use vectorized call
-    t_np = np.random.beta(a_np, b_np)  # shape (B,)
-    t = torch.from_numpy(t_np).to(device=device, dtype=dtype)
-
-    # clamp for numerical stability
-    eps = 1e-7
-    t_clamped = t.clamp(min=eps, max=1.0 - eps)
-
-    # 2) analytic log_prob (depends on a,b so gradients flow)
-    # log p(t) = (a-1) log t + (b-1) log(1-t) - (lgamma(a)+lgamma(b)-lgamma(a+b))
-    logp = (a - 1.0) * torch.log(t_clamped) + (b - 1.0) * torch.log1p(-t_clamped)
-    log_norm = torch.lgamma(a) + torch.lgamma(b) - torch.lgamma(a + b)
-    log_prob = logp - log_norm
-
-    # 3) analytic entropy of Beta
-    psi = torch.digamma
-    entropy = log_norm - (a - 1.0) * psi(a) - (b - 1.0) * psi(b) + (a + b - 2.0) * psi(a + b)
-
-    # t is sampled (no grad), log_prob & entropy are tensors depending on a,b
+    # compute log_prob & entropy on device with graph to a,b
+    dist = Beta(a, b)
+    log_prob = dist.log_prob(t)
+    entropy = dist.entropy()
     return t, log_prob, entropy
