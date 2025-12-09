@@ -72,12 +72,35 @@ class RFWrapper:
         self.last_t = t
         return t
 
+    def sample_t_policy(self, x):
+        """
+        Sample t for the entire batch using the policy network.
+        Returns:
+          - t tensor of shape (B,)
+          - stores a, b, log_prob, and entropy for the batch
+        """
+        if self.policy_nn is None:
+            raise RuntimeError("Policy network missing for ATS mode")
+
+        a, b = self.policy_nn(x)  # a, b are tensors of shape (B,)
+        t, log_prob, entropy = beta_sample_from_ab(a, b, device=self.device)
+
+        # Store the last policy outputs for REINFORCE updates
+        self.last_a = a
+        self.last_b = b
+        self.last_logprob = log_prob
+        self.last_entropy = entropy
+        self.last_t = t
+
+        return t
+
     # ----------------
     # Forward / loss
     # ----------------
     def forward(self, x, cond, t=None):
         """
-        If t is provided (tensor shape (B,) or scalar), uses it; otherwise uses wrapper sampling.
+        Forward pass for the model.
+        If t is None, samples t for the entire batch using the policy or nonadaptive sampling.
         Returns:
           - batch_loss (scalar tensor)
           - blsct list for logging: [(t_i, loss_i), ...] length B
@@ -90,13 +113,11 @@ class RFWrapper:
             if self.policy_mode == "nonadaptive":
                 t = self.sample_t_nonadaptive(b).to(device)
             elif self.policy_mode == "ats":
-                # If ATS and we haven't set last_t, fall back to nonadaptive sampling for full batch
-                # Typically the train loop will call sample_t_policy_for_x0 for one x0 and then pass t here.
-                t = self.sample_t_nonadaptive(b).to(device)
+                t = self.sample_t_policy(x)  # Sample t for the entire batch
             else:
                 t = self.sample_t_nonadaptive(b).to(device)
         else:
-            # ensure shape (B,)
+            # Ensure t has the correct shape (B,)
             if not isinstance(t, torch.Tensor):
                 t = torch.tensor([float(t)] * b, device=device)
             elif t.dim() == 0:
@@ -121,22 +142,22 @@ class RFWrapper:
     # Algorithm 2: compute delta row for a single sample
     # ----------------
     @torch.no_grad()
-    def compute_delta_row(self, x0, cond0, t_scalar, use_same_noise=True):
+    def compute_delta_row(self, x0, cond0, t_tensor, use_same_noise=True):
         """
-        Compute delta_{t_k, tau_j} vector for the single example x0.
+        Compute delta_{t_k, tau_j} vector for a single example x0.
         x0: tensor (C,H,W), cond0: scalar-or-tensor
-        t_scalar: float or tensor scalar in [0,1]
+        t_tensor: tensor of shape (B,) from the forward step
         Returns numpy array of length self.timesteps
-        Important: this is expensive (model eval T times). Use for small subset only.
         """
         device = x0.device
         T = self.timesteps
         taus = np.linspace(0.0, 1.0, T, endpoint=False).astype(np.float32)
 
-        # sample shared noise z1 for fairness (paper suggests same z1)
+        # Sample shared noise z1 for fairness (paper suggests same z1)
         z1 = torch.randn_like(x0).to(device) if use_same_noise else None
 
-        # loss at t
+        # Loss at t
+        t_scalar = t_tensor[0]  # Use the first t value for x0
         t_tensor = torch.tensor([float(t_scalar)], dtype=torch.float32, device=device)
         texp = t_tensor.view([1, *([1] * (len(x0.shape) - 1))])
         if z1 is None:
@@ -147,7 +168,7 @@ class RFWrapper:
         reduce_dims = list(range(1, len(x0.shape)))
         loss_t = ((z1 - x0 - v_t.squeeze(0)) ** 2).mean(dim=reduce_dims).cpu().numpy()  # scalar
 
-        # compute losses across taus
+        # Compute losses across taus
         delta_row = np.zeros((T,), dtype=np.float32)
         for i, tau in enumerate(taus):
             tau_tensor = torch.tensor([float(tau)], dtype=torch.float32, device=device)

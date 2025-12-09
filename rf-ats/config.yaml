@@ -27,6 +27,7 @@ use_true_delta: false
 policy_hidden: 32
 lr_policy: 1.0e-4
 policy_entropy_coef: 0.0
+frequency_steps: 10  # Execute Algorithm 2 and policy updates every 10 steps
 
 # logging / diagnostics
 eval_T: 50
